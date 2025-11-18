@@ -1,0 +1,15 @@
+[project]
+name = "poc-aubank-plan2"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+requires-python = ">=3.13"
+dependencies = [
+    "azure-identity>=1.25.1",
+    "azure-search-documents>=11.6.0",
+    "azure-storage-blob>=12.27.1",
+    "dotenv>=0.9.9",
+    "langfuse>=3.9.0",
+    "openai>=2.7.1",
+    "tiktoken>=0.12.0",
+]
