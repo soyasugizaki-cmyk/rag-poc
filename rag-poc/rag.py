@@ -5,6 +5,7 @@ import os
 import sys
 import pickle
 import argparse
+import re
 from pathlib import Path
 from typing import List, Dict, Any, Tuple
 from datetime import datetime
@@ -161,7 +162,7 @@ def create_text_splitter(chunk_size: int, chunk_overlap: int) -> RecursiveCharac
         chunk_overlap=chunk_overlap,
         length_function=lambda text: len(encoding.encode(text)),
         is_separator_regex=False,
-        separators=["\n\n", "\n", "。", "．", ". ", "！", "？", "、", "，", ", ", " ", ""],
+        separators=["\n# ", "\n", "。", "．", ". ", "！", "？", "、", "，", ", ", " ", ""],
     )
 
 def add_chunk_metadata(chunks: List[Document]) -> Tuple[List[Document], List[Dict]]:
@@ -371,12 +372,19 @@ def find_chunk_ids_for_contexts(contexts: List[str], documents: List[Document]) 
     """コンテキストテキストに対応するchunk_idを見つける"""
     chunk_ids = []
     
-    for context in contexts:
-        # コンテキストテキストと完全一致または部分一致するドキュメントを探す
+    for context in contexts:# contextはテスト生成の際に用いたコンテキスト
+        # まず[CHUNK_ID:xxx]パターンを正規表現で抽出
+        chunk_id_match = re.search(r'\[CHUNK_ID:([^\]]+)\]', context)
+        if chunk_id_match:
+            chunk_id = chunk_id_match.group(1)
+            chunk_ids.append(chunk_id)
+            continue
+        
+        # マーカーが見つからない場合は従来の方法でマッチング
         matched = False
         context_normalized = context.strip()
         
-        for doc in documents:
+        for doc in documents:# documentsは分割されたテキスト
             doc_content = doc.page_content.strip()
             # 完全一致または高い類似度でマッチング
             if context_normalized == doc_content or context_normalized in doc_content:
@@ -415,6 +423,7 @@ def save_testset_to_cache(testset, documents: List[Document]):
                 or sample.eval_sample.retrieved_contexts 
                 or []
             )
+            # テスト生成器が参照ドキュメントを記録していなかった場合には、自力で探す
             chunk_ids = find_chunk_ids_for_contexts(contexts, documents)
         
         # リスト形式で保存
