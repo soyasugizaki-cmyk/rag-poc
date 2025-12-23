@@ -326,7 +326,7 @@ def create_synthesized_test_data(documents: List[Document], max_retries: int = 3
     multi_hop_abstract = MultiHopAbstractQuerySynthesizer(llm=llm)
     # Ragasのquery_distributionは「(Synthesizer, weight)」のリストを想定
     # single_hop 100% にしたい場合は weight=1.0 で固定する
-    query_distribution = [(single_hop, 1.0)]  # クエリ分布を設定（全てsingle_hop）
+    query_distribution = [(single_hop, 1.0)]  # クエリ分布を設定　, (multi_hop, 0.0), (multi_hop_abstract, 0.0)
     
     # ここでプロンプトを「日本語版」に適用する
     async def _adapt_queries_to_japanese():
