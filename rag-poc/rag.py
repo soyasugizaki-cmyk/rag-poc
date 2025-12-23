@@ -5,6 +5,7 @@ import os
 import sys
 import pickle
 import argparse
+import re
 from pathlib import Path
 from typing import List, Dict, Any, Tuple
 from datetime import datetime
@@ -161,7 +162,7 @@ def create_text_splitter(chunk_size: int, chunk_overlap: int) -> RecursiveCharac
         chunk_overlap=chunk_overlap,
         length_function=lambda text: len(encoding.encode(text)),
         is_separator_regex=False,
-        separators=["\n\n", "\n", "。", "．", ". ", "！", "？", "、", "，", ", ", " ", ""],
+        separators=["\n# ", "\n", "。", "．", ". ", "！", "？", "、", "，", ", ", " ", ""],
     )
 
 def add_chunk_metadata(chunks: List[Document]) -> Tuple[List[Document], List[Dict]]:
@@ -296,19 +297,36 @@ def create_synthesized_test_data(documents: List[Document], max_retries: int = 3
 
     import nest_asyncio
     from ragas.testset import TestsetGenerator
-    from ragas.testset.synthesizers import SingleHopSpecificQuerySynthesizer
+    from ragas.testset.synthesizers import SingleHopSpecificQuerySynthesizer, MultiHopSpecificQuerySynthesizer, MultiHopAbstractQuerySynthesizer
     import asyncio
     # 非同期処理の許可
     nest_asyncio.apply()
 
-    # Azure OpenAIクライアント作成（temperatureを下げて安定化）
-    llm = create_azure_llm(temperature=0.1)  # より決定的な出力
+    # Azure OpenAIクライアント作成（temperatureを下げて安定化、JSONモードを有効化）
+    # 注意: JSONモード使用時は、プロンプト内でJSON形式で応答するよう指示する必要があります
+    # Ragasの日本語プロンプトがその指示を含んでいることを前提とします
+    llm = create_azure_llm(
+        temperature=0.1,  # より決定的な出力
+        model_kwargs={
+            "response_format": {"type": "json_object"},  # JSONモードを有効化
+            # システムメッセージに日本語生成の指示を追加（Ragasが使用する場合）
+        },
+        #system_message=(
+        #"あなたは高度な日本語専門家アシスタントです。"
+        #"生成する質問・回答・要約はすべて日本語で書いてください。"
+        #"JSON モードが有効な場合は、JSON 内の値も日本語で記述してください。"
+        #)
+    )
     embeddings = create_azure_embeddings()
     
     # テストセット生成器
     generator = TestsetGenerator.from_langchain(llm=llm, embedding_model=embeddings)
     single_hop = SingleHopSpecificQuerySynthesizer(llm=llm)
-    query_distribution = [(single_hop, 1.0)] # クエリ分布を設定
+    multi_hop = MultiHopSpecificQuerySynthesizer(llm=llm)
+    multi_hop_abstract = MultiHopAbstractQuerySynthesizer(llm=llm)
+    # Ragasのquery_distributionは「(Synthesizer, weight)」のリストを想定
+    # single_hop 100% にしたい場合は weight=1.0 で固定する
+    query_distribution = [(single_hop, 1.0)]  # クエリ分布を設定　, (multi_hop, 0.0), (multi_hop_abstract, 0.0)
     
     # ここでプロンプトを「日本語版」に適用する
     async def _adapt_queries_to_japanese():
@@ -371,12 +389,19 @@ def find_chunk_ids_for_contexts(contexts: List[str], documents: List[Document]) 
     """コンテキストテキストに対応するchunk_idを見つける"""
     chunk_ids = []
     
-    for context in contexts:
-        # コンテキストテキストと完全一致または部分一致するドキュメントを探す
+    for context in contexts:# contextはテスト生成の際に用いたコンテキスト
+        # まず[CHUNK_ID:xxx]パターンを正規表現で抽出
+        chunk_id_match = re.search(r'\[CHUNK_ID:([^\]]+)\]', context)
+        if chunk_id_match:
+            chunk_id = chunk_id_match.group(1)
+            chunk_ids.append(chunk_id)
+            continue
+        
+        # マーカーが見つからない場合は従来の方法でマッチング
         matched = False
         context_normalized = context.strip()
         
-        for doc in documents:
+        for doc in documents:# documentsは分割されたテキスト
             doc_content = doc.page_content.strip()
             # 完全一致または高い類似度でマッチング
             if context_normalized == doc_content or context_normalized in doc_content:
@@ -415,10 +440,11 @@ def save_testset_to_cache(testset, documents: List[Document]):
                 or sample.eval_sample.retrieved_contexts 
                 or []
             )
+            # テスト生成器が参照ドキュメントを記録していなかった場合には、自力で探す
             chunk_ids = find_chunk_ids_for_contexts(contexts, documents)
         
-        # リスト形式で保存
-        expected_chunk_ids_list.append(chunk_ids)
+        # リスト形式で保存（空の場合は空リスト）
+        expected_chunk_ids_list.append(chunk_ids if chunk_ids else [])
     
     # 新しい列を追加
     df_test['expected_chunk_ids'] = expected_chunk_ids_list
@@ -429,6 +455,123 @@ def save_testset_to_cache(testset, documents: List[Document]):
     
     df_test.to_csv(TESTSET_CSV_FILE, index=False)
     print(f"💾 テストセットをCSVに保存しました: {TESTSET_CSV_FILE}")
+
+
+def analyze_question_diversity(user_inputs: List[str], expected_chunk_ids: List[str] | None = None) -> Dict[str, float]:
+    """生成された質問（user_input）の多様性指標を計算する
+    
+    指標:
+        - embedding_variance_mean:
+            質問埋め込みベクトルの次元ごとの分散の平均値
+        - nearest_neighbor_similarity_mean:
+            各質問とそれ以外の質問のコサイン類似度を計算し、その最大値（最近傍類似度）を取り、平均を返す
+        - nearest_neighbor_similarity_variance:
+            上記最近傍類似度の分散
+        - nearest_neighbor_distance_mean:
+            最近傍距離（1 - 最近傍類似度）の平均
+        - nearest_neighbor_distance_variance:
+            最近傍距離の分散
+    
+    Note:
+        expected_chunk_ids は将来拡張用（現時点の指標計算には未使用）。
+    """
+    if not user_inputs:
+        raise ValueError("user_inputs が空です。テストケースが存在しません。")
+    if len(user_inputs) == 1:
+        raise ValueError("user_inputs が 1 件のみのため、多様性指標を計算できません。")
+
+    embeddings_client = create_azure_embeddings()
+    embedding_list = embeddings_client.embed_documents(user_inputs)
+    embeddings_array = np.asarray(embedding_list, dtype=np.float64)  # shape: (N, D)
+
+    # 1) 埋め込み分散
+    var_per_dim = np.var(embeddings_array, axis=0)
+    embedding_variance_mean = float(np.mean(var_per_dim))
+
+    # 2) 最近傍類似度/距離
+    norms = np.linalg.norm(embeddings_array, axis=1, keepdims=True)
+    norms = np.where(norms == 0.0, 1e-12, norms)
+    normalized = embeddings_array / norms
+
+    sim_matrix = normalized @ normalized.T
+    np.fill_diagonal(sim_matrix, -np.inf)
+
+    nearest_similarities = np.max(sim_matrix, axis=1)
+    nearest_distances = 1.0 - nearest_similarities
+
+    nearest_neighbor_similarity_mean = float(np.mean(nearest_similarities))
+    nearest_neighbor_similarity_variance = float(np.var(nearest_similarities))
+    nearest_neighbor_distance_mean = float(np.mean(nearest_distances))
+    nearest_neighbor_distance_variance = float(np.var(nearest_distances))
+
+    return {
+        "num_questions": len(user_inputs),
+        "embedding_variance_mean": embedding_variance_mean,
+        "nearest_neighbor_similarity_mean": nearest_neighbor_similarity_mean,
+        "nearest_neighbor_similarity_variance": nearest_neighbor_similarity_variance,
+        "nearest_neighbor_distance_mean": nearest_neighbor_distance_mean,
+        "nearest_neighbor_distance_variance": nearest_neighbor_distance_variance,
+    }
+
+
+def _extract_user_inputs_and_expected_chunk_ids(testset) -> Tuple[List[str], List[str]]:
+    """テストセットから user_input と expected_chunk_ids を可能な限り抽出する（安全版）"""
+    user_inputs: List[str] = []
+    expected_chunk_ids: List[str] = []
+
+    # 1) to_pandas() から取得
+    try:
+        df_test = testset.to_pandas()
+        if "user_input" in df_test.columns:
+            user_inputs = df_test["user_input"].astype(str).tolist()
+        if "expected_chunk_ids" in df_test.columns:
+            expected_chunk_ids = df_test["expected_chunk_ids"].astype(str).tolist()
+    except Exception:
+        pass
+
+    # 2) samples からフォールバック（RAGAS Testset の構造に対応）
+    if (not user_inputs) and hasattr(testset, "samples"):
+        try:
+            user_inputs = []
+            for s in testset.samples:
+                # s.eval_sample.user_input が一般的
+                if hasattr(s, "eval_sample") and hasattr(s.eval_sample, "user_input"):
+                    ui = str(s.eval_sample.user_input)
+                elif isinstance(s, dict):
+                    ui = str(s.get("user_input", ""))
+                else:
+                    ui = ""
+                if ui.strip():
+                    user_inputs.append(ui)
+        except Exception:
+            user_inputs = []
+
+        try:
+            expected_chunk_ids = []
+            for s in testset.samples:
+                if hasattr(s, "eval_sample") and hasattr(s.eval_sample, "reference_context_ids"):
+                    ids = s.eval_sample.reference_context_ids or []
+                    expected_chunk_ids.append(str(list(ids)))
+                elif isinstance(s, dict):
+                    chunk_id = s.get("chunk_id")
+                    expected_chunk_ids.append(str([chunk_id]) if chunk_id else "[]")
+                else:
+                    expected_chunk_ids.append("[]")
+        except Exception:
+            expected_chunk_ids = []
+
+    # 3) CSV キャッシュからフォールバック
+    if (not expected_chunk_ids) and TESTSET_CSV_FILE.exists():
+        try:
+            df_csv = pd.read_csv(TESTSET_CSV_FILE)
+            if not user_inputs and "user_input" in df_csv.columns:
+                user_inputs = df_csv["user_input"].astype(str).tolist()
+            if "expected_chunk_ids" in df_csv.columns:
+                expected_chunk_ids = df_csv["expected_chunk_ids"].astype(str).tolist()
+        except Exception:
+            pass
+
+    return user_inputs, expected_chunk_ids
 
 def load_testset_from_cache():
     """キャッシュからテストセットを読み込み"""
@@ -636,6 +779,11 @@ def main():
         action="store_true",
         help="評価をスキップ（テストデータの生成・保存のみ実行）",
     )
+    parser.add_argument(
+        "--analyze-diversity",
+        action="store_true",
+        help="生成済みテストケースの質問（user_input）の多様性指標を計算して表示する",
+    )
     args = parser.parse_args()
     validate_azure_env_vars()
     
@@ -679,6 +827,27 @@ def main():
                 print("⚠️  テストデータがないため、処理を終了します")
                 print("=" * 50)
                 return
+
+    # 生成・読み込み済みのテストセットに対して、質問多様性を解析（オプション）
+    if args.analyze_diversity and testset is not None:
+        print("📐 生成済みテストケースの質問多様性を解析しています...")
+        try:
+            user_inputs, expected_chunk_ids = _extract_user_inputs_and_expected_chunk_ids(testset)
+            if not user_inputs:
+                print("⚠️  テストセットから 'user_input' を抽出できなかったため、多様性指標を計算できません。")
+            else:
+                diversity_metrics = analyze_question_diversity(user_inputs, expected_chunk_ids)
+                print("🧮 質問多様性メトリクス:")
+                print(f"  - 質問数: {diversity_metrics['num_questions']}")
+                print(f"  - 埋め込みベクトル分散の平均 (embedding_variance_mean): {diversity_metrics['embedding_variance_mean']:.6f}")
+                print(f"  - 最近傍類似度の平均 (nearest_neighbor_similarity_mean): {diversity_metrics['nearest_neighbor_similarity_mean']:.6f}")
+                print(f"  - 最近傍類似度の分散 (nearest_neighbor_similarity_variance): {diversity_metrics['nearest_neighbor_similarity_variance']:.6f}")
+                print(f"  - 最近傍距離の平均 (nearest_neighbor_distance_mean): {diversity_metrics['nearest_neighbor_distance_mean']:.6f}")
+                print(f"  - 最近傍距離の分散 (nearest_neighbor_distance_variance): {diversity_metrics['nearest_neighbor_distance_variance']:.6f}")
+                print()
+        except Exception as e:
+            print(f"⚠️  質問多様性メトリクスの計算中にエラーが発生しました: {e}")
+            print()
     
     # LangSmithへの保存
     dataset = None
@@ -732,7 +901,9 @@ def main():
                 if 'feedback.context_precision' in df.columns and 'feedback.answer_relevancy' in df.columns:
                     print("\n📊 スコアサマリー:")
                     print(f"  - Context Precision 平均: {df['feedback.context_precision'].mean():.3f}")
-                    print(f"  - Answer Relevancy 平均: {df['feedback.answer_relevancy'].mean():.3f}")
+                    print(f"  - Context Precision 標準偏差: {df['feedback.context_precision'].std():.3f}")
+                    print(f"  - Context Recall 平均: {df['feedback.context_recall'].mean():.3f}")
+                    print(f"  - Context Recall 標準偏差: {df['feedback.context_recall'].std():.3f}")
             else:
                 print("⚠️  評価をスキップしました（LangSmith APIキーが未設定）\n")
     else:
